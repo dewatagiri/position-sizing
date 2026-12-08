@@ -15,8 +15,20 @@ import json
 import urllib.request
 import datetime
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8654119191:AAFvM4z-Wam69-VkfmZ8cK8-ahknql7nT5E")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "527580033")
+# Read only from GitHub secrets. Never put a token in this file: the repo is public.
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+# Binance blocks US IPs (HTTP 451), and GitHub runners are in the US.
+# Try Binance's market-data-only host first, then Binance.com, then Binance.US.
+# All three return the same kline format.
+KLINE_SOURCES = [
+    ("data-api.binance.vision", "Binance"),
+    ("api.binance.com", "Binance"),
+    ("api.binance.us", "Binance.US"),
+]
+_good_host = None  # first host that worked this run, tried first next time
+_source_used = set()
 
 # (title, [sector ETFs], [example leaders])
 SECTORS = [
@@ -43,27 +55,41 @@ WEEKEND_CHECKLIST = [
 ]
 
 def fetch_klines(symbol="BTCUSDT", interval="1d", limit=30):
-    """Fetch candles from Binance public API."""
-    url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
+    """Fetch candles, trying each source in KLINE_SOURCES until one answers."""
+    global _good_host
+    hosts = [h for h, _ in KLINE_SOURCES]
+    if _good_host in hosts:
+        hosts.remove(_good_host)
+        hosts.insert(0, _good_host)
+    for host in hosts:
+        url = f"https://{host}/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode())
             # Format: [open_time, open, high, low, close, volume, ...]
-            candles = []
-            for d in data:
-                candles.append({
-                    "open": float(d[1]),
-                    "high": float(d[2]),
-                    "low": float(d[3]),
-                    "close": float(d[4]),
-                    "volume": float(d[5]),
-                    "time": d[0]
-                })
-            return candles
-    except Exception as e:
-        print(f"Error fetching {symbol} {interval}: {e}")
-        return []
+            candles = [{
+                "open": float(d[1]),
+                "high": float(d[2]),
+                "low": float(d[3]),
+                "close": float(d[4]),
+                "volume": float(d[5]),
+                "time": d[0]
+            } for d in data]
+            if candles:
+                _good_host = host
+                _source_used.add(dict(KLINE_SOURCES)[host])
+                print(f"Fetched {symbol} {interval} from {host}")
+                return candles
+        except Exception as e:
+            print(f"Error fetching {symbol} {interval} from {host}: {e}")
+    return []
+
+
+def source_line():
+    if not _source_used:
+        return "⚠️ <i>Price data unavailable this run (all sources failed).</i>\n"
+    return f"<i>Price data: {', '.join(sorted(_source_used))}</i>\n"
 
 def analyze_structure(symbol="BTCUSDT"):
     """Identify Highs, Lows, Range boundaries, and key deviation checks."""
@@ -151,6 +177,7 @@ def generate_night_review():
         msg += f"• <b>Mid-Range:</b> ${coin['range_mid']:,.2f}\n"
         msg += f"• <b>Deviation Status:</b> {coin['deviation_state']}\n\n"
 
+    msg += source_line() + "\n"
     msg += f"🎯 <b>Kabun Setup Criteria Reminder:</b>\n"
     msg += f"1. Minimum 2 taps each side confirmed on 4H/Daily.\n"
     msg += f"2. Enter on <b>3rd tap ONLY</b> after a clear deviation on Lower Timeframe (15m/1h).\n"
@@ -170,7 +197,10 @@ def generate_presession_brief():
     msg += f"━━━━━━━━━━━━━━━━━━━━━\n\n"
 
     msg += f"🚨 <b>1. Pre-Session Event & Volatility Check</b>\n"
-    msg += f"• BTC: ${btc['current_price']:,.2f} | ETH: ${eth['current_price']:,.2f}\n"
+    btc_px = f"${btc['current_price']:,.2f}" if btc else "n/a"
+    eth_px = f"${eth['current_price']:,.2f}" if eth else "n/a"
+    msg += f"• BTC: {btc_px} | ETH: {eth_px}\n"
+    msg += f"• {source_line()}"
     msg += f"• Verify no scheduled CPI / FOMC / NFP releases during your entry window.\n"
     msg += f"• Rule: If major high-impact news spikes against daily loss limit, sit out!\n\n"
 
@@ -209,11 +239,14 @@ def generate_sector_watchlist():
     return msg
 
 if __name__ == "__main__":
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        sys.exit("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secret is missing.")
     mode = sys.argv[1] if len(sys.argv) > 1 else "night"
+    sent_ok = True
     if mode == "night":
         text = generate_night_review()
     elif mode == "presession":
-        send_telegram_message(generate_presession_brief())
+        sent_ok = send_telegram_message(generate_presession_brief())
         text = generate_sector_watchlist()
     elif mode == "sectors":
         text = generate_sector_watchlist()
@@ -222,4 +255,6 @@ if __name__ == "__main__":
     else:
         text = f"Unknown mode {mode}"
 
-    send_telegram_message(text)
+    sent_ok = send_telegram_message(text) and sent_ok
+    if not sent_ok:
+        sys.exit(1)  # show red in GitHub if Telegram did not get the message

@@ -34,16 +34,18 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ github.event.inputs.mode }}
+          SCHEDULE: ${{ github.event.schedule }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            MODE="${{ github.event.inputs.mode }}"
+          # GitHub often starts scheduled runs hours late, so pick the mode
+          # from which cron line fired, not from the clock.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            MODE="$INPUT_MODE"
+          elif [ "$SCHEDULE" = "0 13 * * *" ]; then
+            MODE="night"
           else
-            HOUR=$(date -u +%H)
-            if [ "$HOUR" -eq 13 ]; then
-              MODE="night"
-            else
-              MODE="presession"
-            fi
+            MODE="presession"
           fi
           echo "Executing mode: $MODE"
           python scripts/daily_prop_brief.py "$MODE"
